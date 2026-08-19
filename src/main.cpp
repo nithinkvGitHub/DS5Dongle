@@ -9,6 +9,10 @@
 #include "utils.h"
 #include "resample.h"
 #include "audio.h"
+#include "btstack_util.h"
+#if ENABLE_DEBUG
+#include "debug.h"
+#endif
 #include "wake.h"
 #ifdef ENABLE_WAKE_HID
 #include "ps_shortcut.h"
@@ -18,13 +22,13 @@
 #include "hardware/watchdog.h"
 #include "hardware/gpio.h"
 #include "pico/cyw43_arch.h"
-#include "state_mgr.h"
 #if ENABLE_SERIAL
 #include "pico/stdio_usb.h"
 #endif
 #include "config.h"
 #include "cmd.h"
 #include "dse.h"
+#include "status_gpio.h"
 #if ENABLE_BATT_LED
 #include "battery_led.h"
 #endif
@@ -32,7 +36,7 @@
 // Pico SDK speciifically for waiting on conditions
 #include "pico/critical_section.h"
 
-int reportSeqCounter = 0;
+uint8_t reportSeqCounter = 0;
 uint8_t packetCounter = 0;
 bool spk_active = false;
 
@@ -102,6 +106,22 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
         if ((data[56] & 1) != (interrupt_in_data[53] & 1)) {
             set_headset(data[56] & 1);
         }
+        if (((data[56] >> 2) & 1) != ((interrupt_in_data[53] >> 2) & 1)) {
+            const SetStateData state{
+                .AllowMuteLight = 1,
+                .MuteLightMode = ((data[56] >> 2) & 1) ? MuteLight::On : MuteLight::Off,
+            };
+            update_state(state);
+        }
+        /*if (((data[12] >> 2) & 1) != ((interrupt_in_data[9] >> 2) & 1)) {
+            // 如果开启了扬声器静音，这时候再按下麦克风静音，会导致扬声器静音接触。实测有线连接 DS5 也会有这个 bug
+            // 有 bug，会导致游戏设置与固件设置冲突。但是实测有线连接在游戏外也不支持开关静音，先不做了。
+            const SetStateData state{
+                .AllowAudioMute = 1,
+                .MicMute = !((interrupt_in_data[56] >> 2) & 1),
+            };
+            update_state(state);
+        }*/
 
         // Wake-on-PS must observe every BT input report regardless of polling
         // mode: the wake feature has its own state to maintain (button-byte
@@ -170,10 +190,10 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t
 
     std::vector<uint8_t> feature_data = get_feature_data(report_id, reqlen);
     if (!feature_data.empty()) {
-        memcpy(buffer, feature_data.data() + 1, feature_data.size() - 1);
+        memcpy(buffer, feature_data.data(), feature_data.size());
     }
 
-    return feature_data.empty() ? 0 : feature_data.size() - 1;
+    return feature_data.empty() ? 0 : feature_data.size();
 }
 
 bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
@@ -221,22 +241,40 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
     if (report_id == 0) {
         switch (buffer[0]) {
             case 0x02: {
-                state_update(buffer + 1, bufsize - 1);
-                bool send_now = ((buffer[1] >> 1) & 1) || // UseRumbleNotHaptics
-                                ((buffer[39] >> 3) & 1); // UseRumbleNotHaptics2
-                if (!send_now && spk_active) {
-                    break;
-                }
                 uint8_t outputData[78]{};
                 outputData[0] = 0x31;
                 outputData[1] = reportSeqCounter << 4;
-                if (++reportSeqCounter == 256) {
-                    reportSeqCounter = 0;
-                }
+                reportSeqCounter = (reportSeqCounter + 1) & 0x0F;
                 outputData[2] = 0x10;
-                // memcpy(outputData + 3, buffer + 1, bufsize - 1);
-                state_set(outputData + 3, sizeof(SetStateData));
+                SetStateData state{};
+                memcpy(&state,buffer + 1,sizeof(SetStateData));
+
+                const auto &config = get_config();
+                if (config.trigger_reduce > 0) {
+                    state.AllowMotorPowerLevel = 1;
+                    state.TriggerMotorPowerReduction = config.trigger_reduce;
+                }
+                if (config.speaker_gain > 0) {
+                    state.AllowAudioControl2 = 1;
+                    state.SpeakerCompPreGain = config.speaker_gain;
+                }
+                if (config.mic_select != 0) {
+                    state.AllowAudioControl = 1;
+                    state.MicSelect = config.mic_select;
+                }
+                if (config.lock_volume) {
+                    state.AllowHeadphoneVolume = 0;
+                    state.AllowMicVolume = 0;
+                    state.AllowSpeakerVolume = 0;
+                    state.AllowAudioMute = 0;
+                    state.AllowMuteLight = 0;
+                }
+
+                memcpy(outputData + 3, &state, sizeof(SetStateData));
                 bt_write(outputData, sizeof(outputData));
+#if ENABLE_VERBOSE
+                printf_hexdump(outputData,sizeof(outputData));
+#endif
                 break;
             }
         }
@@ -246,7 +284,7 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
         report_id == 0x60 ||
         report_id == 0x62 ||
         report_id == 0x61) {
-        set_feature_data(report_id, const_cast<uint8_t *>(buffer), bufsize);
+        // set_feature_data(report_id, const_cast<uint8_t *>(buffer), bufsize);
     }
 }
 
@@ -277,6 +315,10 @@ int main() {
     board_init_after_tusb();
 #if ENABLE_SERIAL
     stdio_usb_init();
+    while (!stdio_usb_connected()) {
+        tud_task();
+    }
+    sleep_ms(150);
 #endif
 
     if (cyw43_arch_init()) {
@@ -296,6 +338,10 @@ int main() {
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
 #ifdef WAVESHARE_RP2350B_PLUS_W
     gpio_put(23, 0); // CYW43 initialized successfully
+#endif
+
+#ifdef CYW43_WL_GPIO_SMPS_PIN
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_SMPS_PIN, true);
 #endif
 
 #if ENABLE_BATT_LED
@@ -324,12 +370,12 @@ int main() {
     wake_init();
 
     config_load();
+    gpio_on_disconnect();
 
     bt_init();
     bt_register_data_callback(on_bt_data);
 
     audio_init();
-    state_init();
 
 #if !ENABLE_SERIAL
     watchdog_enable(1000, true);
@@ -343,6 +389,9 @@ int main() {
         tud_task();
         wake_task();
         audio_loop();
+#if ENABLE_DEBUG
+        debug_log_core1_stack_usage();
+#endif
         interrupt_loop();
 #if ENABLE_BATT_LED
         battery_led_tick();
