@@ -14,9 +14,9 @@
 #ifndef _BOARDS_WAVESHARE_RP2350B_PLUS_W
 #define _BOARDS_WAVESHARE_RP2350B_PLUS_W
 
-pico_board_cmake_set(PICO_PLATFORM, rp2350)
-pico_board_cmake_set(PICO_CYW43_SUPPORTED, 1)
-pico_board_cmake_set(PICO_DEFAULT_BOOT_STAGE2, boot2_w25q080)
+// pico_cmake_set PICO_PLATFORM = rp2350
+// pico_cmake_set PICO_CYW43_SUPPORTED = 1
+// pico_cmake_set PICO_DEFAULT_BOOT_STAGE2 = boot2_w25q080
 
 // For board detection
 #define WAVESHARE_RP2350B_PLUS_W

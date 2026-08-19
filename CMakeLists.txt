@@ -115,6 +115,7 @@ add_executable(ds5-bridge
         src/cmd.cpp
         src/state_mgr.cpp
         src/ram_mem.c
+        src/ble_beacon.cpp
 )
 
 if (ENABLE_BATT_LED)
@@ -335,6 +336,7 @@ target_link_libraries(ds5-bridge
         hardware_timer
         hardware_flash
         pico_btstack_classic
+        pico_btstack_ble
 #        pico_cyw43_arch_threadsafe_background
         pico_cyw43_arch_poll
         pico_btstack_cyw43

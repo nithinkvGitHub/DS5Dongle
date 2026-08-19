@@ -16,6 +16,7 @@
 #include "hardware/clocks.h"
 #include "hardware/vreg.h"
 #include "hardware/watchdog.h"
+#include "hardware/gpio.h"
 #include "pico/cyw43_arch.h"
 #include "state_mgr.h"
 #if ENABLE_SERIAL
@@ -250,6 +251,13 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
 }
 
 int main() {
+#ifdef WAVESHARE_RP2350B_PLUS_W
+    // Drive onboard LED2 (GPIO 23) high on boot to visually confirm code execution
+    gpio_init(23);
+    gpio_set_dir(23, GPIO_OUT);
+    gpio_put(23, 1);
+#endif
+
 #if SYS_CLOCK_KHZ != 150000
     vreg_set_voltage(VREG_VOLTAGE_1_20);
     sleep_ms(1000);
@@ -273,9 +281,22 @@ int main() {
 
     if (cyw43_arch_init()) {
         printf("Failed to initialize CYW43\n");
+#ifdef WAVESHARE_RP2350B_PLUS_W
+        // Fast blink on error
+        while (1) {
+            gpio_put(23, 1);
+            sleep_ms(100);
+            gpio_put(23, 0);
+            sleep_ms(100);
+        }
+#else
         return 1;
+#endif
     }
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
+#ifdef WAVESHARE_RP2350B_PLUS_W
+    gpio_put(23, 0); // CYW43 initialized successfully
+#endif
 
 #if ENABLE_BATT_LED
     battery_led_init();

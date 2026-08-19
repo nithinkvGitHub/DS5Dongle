@@ -20,6 +20,7 @@
 #include "state_mgr.h"
 #include "dse.h"
 #include "wake.h"
+#include "ble_beacon.h"
 #include "pico/util/queue.h"
 #if ENABLE_BATT_LED
 #include "battery_led.h"
@@ -74,12 +75,16 @@ static bt_data_callback_t bt_data_callback = nullptr;
 static bool check_dse = false;
 static int8_t bt_rssi = 0;
 unordered_map<uint8_t, vector<uint8_t> > feature_data;
-queue_t send_fifo;
-
 struct send_element {
-    uint8_t data[512];
-    size_t len;
+    uint8_t data[548];
+    uint16_t len;
 };
+static queue_t send_fifo;
+
+// Authentication collision recovery state
+static uint8_t auth_retry_count = 0;
+static bool auth_retry_pending = false;
+static uint32_t auth_retry_at_ms = 0;
 
 absolute_time_t inactive_time = 0; // 手柄长时间静默
 
@@ -145,7 +150,8 @@ void bt_l2cap_init() {
 }
 
 int bt_init() {
-    queue_init(&send_fifo, sizeof(send_element), 10);
+    ble_beacon_init();
+    queue_init(&send_fifo, sizeof(send_element), 4);
 
     bt_l2cap_init();
 
@@ -340,6 +346,16 @@ void bt_bootsel_hold_action() {
 }
 
 void bt_inquiring_led() {
+    // Process pending authentication collision retry
+    if (auth_retry_pending && acl_handle != HCI_CON_HANDLE_INVALID) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if (now >= auth_retry_at_ms) {
+            auth_retry_pending = false;
+            printf("[HCI] Retrying authentication on handle=0x%04X (attempt %u)\n", acl_handle, auth_retry_count);
+            hci_send_cmd(&hci_authentication_requested, acl_handle);
+        }
+    }
+
     // BOOTSEL clear-confirmation triple-flash takes priority over inquiry blink
     if (bt_clear_flash_toggles_remaining > 0) {
         uint32_t now = to_ms_since_boot(get_absolute_time());
@@ -490,6 +506,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
                 acl_handle = handle;
                 bt_rssi = 0;
                 bd_addr_copy(current_device_addr, conn_addr);
+                ble_beacon_trigger();
                 printf("[HCI] ACL connected handle=0x%04X\n", handle);
                 printf("[HCI] Request authentication on handle=0x%04X\n", handle);
                 hci_send_cmd(&hci_authentication_requested, handle);
@@ -545,10 +562,24 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             const hci_con_handle_t handle = hci_event_authentication_complete_get_connection_handle(packet);
             printf("[HCI] Authentication complete handle=0x%04X status=0x%02X\n", handle, status);
             if (status != ERROR_CODE_SUCCESS) {
-                printf("[HCI] Authentication failed, drop stored key for %s\n", bd_addr_to_str(current_device_addr));
+                // Collision recovery: LMP transaction collision (0x23) or different transaction collision (0x2A)
+                if ((status == 0x23 || status == 0x2A) && auth_retry_count < 3) {
+                    auth_retry_count++;
+                    auth_retry_pending = true;
+                    auth_retry_at_ms = to_ms_since_boot(get_absolute_time()) + 250 * auth_retry_count;
+                    printf("[HCI] Authentication collision (0x%02X), scheduling retry %u in %u ms\n",
+                           status, auth_retry_count, 250 * auth_retry_count);
+                    break;
+                }
+                auth_retry_count = 0;
+                auth_retry_pending = false;
+                printf("[HCI] Authentication failed status=0x%02X, drop stored key for %s\n", status, bd_addr_to_str(current_device_addr));
                 gap_drop_link_key_for_bd_addr(current_device_addr);
-                // gap_inquiry_start(30);
+                // Disconnect to recover cleanly
+                hci_send_cmd(&hci_disconnect, handle, 0x05);
             } else {
+                auth_retry_count = 0;
+                auth_retry_pending = false;
                 hci_send_cmd(&hci_set_connection_encryption, handle, 1);
             }
             break;
@@ -605,6 +636,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
 #endif
             gap_connectable_control(1);
             gap_discoverable_control(1);
+            ble_beacon_stop();
             const uint8_t reason = hci_event_disconnection_complete_get_reason(packet);
             device_found = false;
             new_pair = false;
@@ -613,6 +645,8 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             hid_control_cid = 0;
             hid_interrupt_cid = 0;
             while (queue_try_remove(&send_fifo, NULL)) {}
+            auth_retry_count = 0;
+            auth_retry_pending = false;
             cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
 #if ENABLE_BATT_LED
             battery_led_on_disconnect();
@@ -745,6 +779,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                     printf("[L2CAP] Remote Interrupt MTU: %d\n",mtu);
 
                     wake_on_bt_connect();
+                    ble_beacon_trigger();
 
                     gap_connectable_control(false);
                     gap_discoverable_control(false);
@@ -794,8 +829,6 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
         }
 
         case L2CAP_EVENT_CAN_SEND_NOW: {
-            // printf("[L2CAP] L2CAP_EVENT_CAN_SEND_NOW\n");
-
             send_element send_packet{};
             if (queue_try_remove(&send_fifo, &send_packet)) {
                 const uint8_t status = l2cap_send(hid_interrupt_cid, send_packet.data, send_packet.len);
